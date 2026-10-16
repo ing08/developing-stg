@@ -1,0 +1,71 @@
+name: Stage candidate
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: '正本 ing08/developing の完全な40桁コミットSHA'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: staging-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate SHA
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: ing08/developing
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - run: node --check site/app.js && node --check site/data.js
+      - name: Build once
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python3 scripts/bundle.py build "$SOURCE_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: |
+            build/site.zip
+            build/manifest.json
+          retention-days: 90
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deploy
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify published version
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          for attempt in {1..12}; do
+            if curl -fsSL "https://ing08.github.io/developing-stg/version.json?run=$GITHUB_RUN_ID" | python3 -c 'import json,sys,os; assert json.load(sys.stdin)["source_sha"]==os.environ["SOURCE_SHA"]'; then
+              echo "STG: https://ing08.github.io/developing-stg/ — $SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
